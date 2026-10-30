@@ -36,7 +36,7 @@ def startup_event():
 # Models
 class IMAPCredentials(BaseModel):
     user: str
-    password: str
+    password: Optional[str] = ""
     server: Optional[str] = "imap.gmail.com"
     port: Optional[int] = 993
     search_query: Optional[str] = 'coursesu OR "Super U" OR "ticket de caisse"'
@@ -635,9 +635,13 @@ def get_sync_status():
     conn.close()
 
     cfg_dict = dict(cfg) if cfg else None
-    if cfg_dict and cfg_dict.get("imap_password"):
-        cfg_dict["has_password"] = True
-        cfg_dict["imap_password"] = "••••••••••••••••"
+    if cfg_dict:
+        stored_pwd = cfg_dict.get("imap_password") or ""
+        # Valid stored password: not empty and does not contain bullet characters
+        has_valid_pwd = bool(stored_pwd and "•" not in stored_pwd)
+        cfg_dict["has_password"] = has_valid_pwd
+        # Never transmit password or bullet placeholder back to frontend
+        cfg_dict["imap_password"] = ""
 
     return {
         "state": SYNC_STATE,
@@ -648,14 +652,42 @@ def get_sync_status():
 
 @app.post("/api/sync/test")
 def test_sync(creds: IMAPCredentials):
-    res = test_imap_connection(creds.user, creds.password, creds.server, creds.port)
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("SELECT imap_password FROM sync_config WHERE id = 1")
+    row = cursor.fetchone()
+    conn.close()
+    stored_pwd = row[0] if (row and row[0]) else ""
+
+    pwd = (creds.password or "").strip()
+    if not pwd or "•" in pwd:
+        if stored_pwd and "•" not in stored_pwd:
+            pwd = stored_pwd
+        else:
+            return {"success": False, "message": "Veuillez saisir votre mot de passe d'application Google (16 caractères)."}
+
+    res = test_imap_connection(creds.user, pwd, creds.server, creds.port)
     return res
 
 @app.post("/api/sync/start")
 def start_sync(creds: IMAPCredentials):
     conn = get_db()
     cursor = conn.cursor()
-    # Save config
+    cursor.execute("SELECT imap_password FROM sync_config WHERE id = 1")
+    row = cursor.fetchone()
+    stored_pwd = row[0] if (row and row[0]) else ""
+
+    pwd = (creds.password or "").strip()
+    if not pwd or "•" in pwd:
+        if stored_pwd and "•" not in stored_pwd:
+            final_password = stored_pwd
+        else:
+            conn.close()
+            raise HTTPException(status_code=400, detail="Veuillez saisir votre mot de passe d'application Google (16 caractères).")
+    else:
+        final_password = pwd
+
+    # Save config (only valid non-bullet password)
     cursor.execute("""
         INSERT INTO sync_config (id, imap_user, imap_password, imap_server, imap_port, search_query)
         VALUES (1, ?, ?, ?, ?, ?)
@@ -665,13 +697,13 @@ def start_sync(creds: IMAPCredentials):
             imap_server = excluded.imap_server,
             imap_port = excluded.imap_port,
             search_query = excluded.search_query
-    """, (creds.user, creds.password, creds.server, creds.port, creds.search_query))
+    """, (creds.user, final_password, creds.server, creds.port, creds.search_query))
     conn.commit()
     conn.close()
 
     started = start_background_sync(
         creds.user, 
-        creds.password, 
+        final_password, 
         creds.server, 
         creds.port, 
         creds.search_query,

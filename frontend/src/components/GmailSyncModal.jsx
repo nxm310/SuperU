@@ -11,6 +11,7 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
   
   const [testing, setTesting] = useState(false);
   const [testResult, setTestResult] = useState(null);
+  const [hasSavedPassword, setHasSavedPassword] = useState(false);
   
   const [syncState, setSyncState] = useState(null);
   const [syncing, setSyncing] = useState(false);
@@ -33,7 +34,8 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
       }
       if (data.config) {
         setEmail(data.config.imap_user || '');
-        setPassword(data.config.imap_password || '');
+        setHasSavedPassword(Boolean(data.config.has_password));
+        setPassword('');
         if (data.config.search_query) setSearchQuery(data.config.search_query);
       }
     }).catch(console.error);
@@ -69,8 +71,12 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
   if (!isOpen) return null;
 
   const handleTest = async () => {
-    if (!email || !password) {
-      setTestResult({ success: false, message: 'Veuillez saisir votre adresse email et le mot de passe d\'application.' });
+    if (!email) {
+      setTestResult({ success: false, message: 'Veuillez saisir votre adresse email.' });
+      return;
+    }
+    if (!password && !hasSavedPassword) {
+      setTestResult({ success: false, message: 'Veuillez saisir votre mot de passe d\'application Google (16 caractères).' });
       return;
     }
     setTesting(true);
@@ -78,6 +84,9 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
     try {
       const res = await testSyncConnection({ user: email, password });
       setTestResult(res);
+      if (res.success && password) {
+        setHasSavedPassword(true);
+      }
     } catch (err) {
       setTestResult({ success: false, message: err.message });
     } finally {
@@ -87,8 +96,12 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
 
   const handleStartSync = async (e) => {
     e.preventDefault();
-    if (!email || !password) {
-      setError('Veuillez remplir votre adresse email et mot de passe.');
+    if (!email) {
+      setError('Veuillez renseigner votre adresse email.');
+      return;
+    }
+    if (!password && !hasSavedPassword) {
+      setError('Veuillez saisir votre mot de passe d\'application Google.');
       return;
     }
     setError(null);
@@ -100,6 +113,9 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
         search_query: searchQuery,
         full_rescan: fullRescan 
       });
+      if (password) {
+        setHasSavedPassword(true);
+      }
     } catch (err) {
       setError(err.message);
       setSyncing(false);
@@ -189,15 +205,22 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
             </div>
 
             <div>
-              <label className="block text-xs font-semibold text-slate-700 mb-1">
-                Mot de passe d'application (16 caractères)
-              </label>
+              <div className="flex items-center justify-between mb-1">
+                <label className="block text-xs font-semibold text-slate-700">
+                  Mot de passe d'application (16 caractères)
+                </label>
+                {hasSavedPassword && (
+                  <span className="text-[11px] text-emerald-600 font-medium flex items-center gap-1">
+                    <CheckCircle2 className="w-3.5 h-3.5 text-emerald-500" /> Mot de passe enregistré
+                  </span>
+                )}
+              </div>
               <div className="relative">
                 <Key className="w-4 h-4 text-slate-400 absolute left-3 top-3" />
                 <input
                   type={showPassword ? 'text' : 'password'}
-                  required
-                  placeholder="xxxx xxxx xxxx xxxx"
+                  required={!hasSavedPassword}
+                  placeholder={hasSavedPassword ? "•••••••••••••••• (enregistré - laisser vide)" : "xxxx xxxx xxxx xxxx"}
                   value={password}
                   onChange={(e) => setPassword(e.target.value)}
                   className="w-full pl-9 pr-10 py-2 text-sm border border-slate-300 rounded-lg focus:outline-none focus:ring-2 focus:ring-sky-500 focus:border-transparent text-slate-900 font-mono"
@@ -210,6 +233,11 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
                   {showPassword ? <EyeOff className="w-4 h-4" /> : <Eye className="w-4 h-4" />}
                 </button>
               </div>
+              {hasSavedPassword && (
+                <p className="text-[11px] text-slate-500 mt-1">
+                  Un mot de passe valide est déjà configuré. Laissez ce champ vide pour continuer à l'utiliser.
+                </p>
+              )}
             </div>
 
             {/* Incremental Scan Info */}
@@ -281,10 +309,18 @@ export default function GmailSyncModal({ isOpen, onClose, onSyncComplete }) {
             )}
 
             {/* Success message when finished */}
-            {!syncing && !syncState?.is_running && syncState?.progress_percent === 100 && (
+            {!syncing && !syncState?.is_running && syncState?.progress_percent === 100 && !syncState?.error && (
               <div className="p-3 bg-emerald-50 text-emerald-800 border border-emerald-200 rounded-lg text-xs flex items-center gap-2">
                 <CheckCircle2 className="w-4 h-4 text-emerald-600 shrink-0" />
                 <span>{syncState.current_step}</span>
+              </div>
+            )}
+
+            {/* Error message from background sync */}
+            {!syncing && !syncState?.is_running && syncState?.error && (
+              <div className="p-3 bg-red-50 text-red-800 border border-red-200 rounded-lg text-xs flex items-center gap-2">
+                <AlertCircle className="w-4 h-4 text-red-600 shrink-0" />
+                <span>{syncState.current_step || syncState.error}</span>
               </div>
             )}
 

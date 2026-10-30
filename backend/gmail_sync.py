@@ -36,6 +36,8 @@ def decode_mime_words(s: str) -> str:
 def test_imap_connection(user: str, password: str, server: str = "imap.gmail.com", port: int = 993) -> Dict[str, Any]:
     """Test connection and authentication to IMAP server."""
     clean_pass = password.replace(" ", "").strip()
+    if not clean_pass or "•" in clean_pass:
+        return {"success": False, "message": "Mot de passe invalide ou masqué. Veuillez saisir votre mot de passe d'application Google (16 caractères)."}
     try:
         mail = imaplib.IMAP4_SSL(server, port)
         mail.login(user.strip(), clean_pass)
@@ -77,6 +79,17 @@ def run_imap_sync(user: str, password: str, server: str = "imap.gmail.com", port
     log_id = cursor.lastrowid
     conn.commit()
 
+    if not clean_pass or "•" in clean_pass:
+        err_msg = "Mot de passe d'application Google invalide ou masqué. Veuillez le renseigner à nouveau."
+        SYNC_STATE["is_running"] = False
+        SYNC_STATE["error"] = err_msg
+        SYNC_STATE["current_step"] = f"Échec de la synchronisation : {err_msg}"
+        cursor.execute("UPDATE sync_logs SET finished_at = CURRENT_TIMESTAMP, status = 'error', error_message = ? WHERE id = ?", (err_msg, log_id))
+        cursor.execute("UPDATE sync_config SET last_sync_status = 'error', last_sync_message = ? WHERE id = 1", (err_msg,))
+        conn.commit()
+        conn.close()
+        return
+
     # Determine latest ticket date in DB for incremental scan
     since_dt = None
     imap_date = None
@@ -106,57 +119,97 @@ def run_imap_sync(user: str, password: str, server: str = "imap.gmail.com", port
         SYNC_STATE["progress_percent"] = 10
 
         # Perform IMAP search
+        candidate_uids = []
         if imap_date:
             SYNC_STATE["current_step"] = f"Recherche incrémentale des nouveaux tickets depuis le {since_dt.strftime('%d/%m/%Y')}..."
+            # 1. Search with SUBJECT "ticket de caisse"
             try:
                 ret, data = mail.search(None, 'SINCE', imap_date, 'SUBJECT', '"ticket de caisse"')
-            except Exception:
-                ret, data = mail.search(None, 'SUBJECT', '"ticket de caisse"')
+                if ret == "OK" and data and data[0]:
+                    candidate_uids = data[0].split()
+            except Exception as e:
+                print(f"IMAP search error (ticket de caisse): {e}")
+
+            # 2. Broader search fallback if nothing found with full phrase
+            if not candidate_uids:
+                try:
+                    ret, data = mail.search(None, 'SINCE', imap_date, 'SUBJECT', '"ticket"')
+                    if ret == "OK" and data and data[0]:
+                        candidate_uids = data[0].split()
+                except Exception as e:
+                    print(f"IMAP search fallback error (ticket): {e}")
         else:
             SYNC_STATE["current_step"] = "Recherche de tous les e-mails 'ticket de caisse'..."
-            ret, data = mail.search(None, 'SUBJECT', '"ticket de caisse"')
-        
-        candidate_uids = []
-        if ret == "OK" and data and data[0]:
-            candidate_uids = data[0].split()
+            try:
+                ret, data = mail.search(None, 'SUBJECT', '"ticket de caisse"')
+                if ret == "OK" and data and data[0]:
+                    candidate_uids = data[0].split()
+            except Exception:
+                pass
+            if not candidate_uids:
+                try:
+                    ret, data = mail.search(None, 'SUBJECT', '"ticket"')
+                    if ret == "OK" and data and data[0]:
+                        candidate_uids = data[0].split()
+                except Exception:
+                    pass
 
         total_candidates = len(candidate_uids)
         if total_candidates == 0:
+            finish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             SYNC_STATE["progress_percent"] = 100
             if imap_date:
                 SYNC_STATE["current_step"] = f"Base à jour : aucun nouveau ticket depuis le {since_dt.strftime('%d/%m/%Y')}."
             else:
                 SYNC_STATE["current_step"] = "Aucun email de ticket de caisse trouvé."
             SYNC_STATE["is_running"] = False
+            cursor.execute("UPDATE sync_logs SET finished_at = ?, status = 'success', emails_found = 0, tickets_imported = 0, duplicates_skipped = 0 WHERE id = ?", (finish_time, log_id))
+            cursor.execute("UPDATE sync_config SET last_sync_time = ?, last_sync_status = 'success', last_sync_message = ? WHERE id = 1", (finish_time, SYNC_STATE["current_step"]))
+            conn.commit()
+            conn.close()
             mail.logout()
             return
 
         SYNC_STATE["progress_percent"] = 15
         SYNC_STATE["current_step"] = f"Filtrage des emails récents ({total_candidates} trouvés)..."
 
-        # The user's exact subject requirement
-        required_phrase = "votre ticket de caisse pour votre achat"
-
         matching_uids = []
+        phrase = search_query.strip().lower() if (search_query and search_query.strip()) else ""
+
         for uid in candidate_uids:
             try:
-                r, d = mail.fetch(uid, '(BODY[HEADER.FIELDS (SUBJECT)])')
+                r, d = mail.fetch(uid, '(BODY[HEADER.FIELDS (SUBJECT FROM)])')
                 if r == "OK" and d and d[0] and len(d[0]) > 1:
-                    raw_subj = email.message_from_bytes(d[0][1]).get("Subject", "")
+                    raw_hdr = email.message_from_bytes(d[0][1])
+                    raw_subj = raw_hdr.get("Subject", "")
                     subj_str = decode_mime_words(raw_subj).lower()
-                    if required_phrase in subj_str:
+                    raw_from = raw_hdr.get("From", "").lower()
+                    
+                    is_match = (
+                        "ticket de caisse" in subj_str or
+                        "votre ticket" in subj_str or
+                        ("courses u" in raw_from and "ticket" in subj_str) or
+                        ("super u" in raw_from and "ticket" in subj_str) or
+                        (phrase and phrase in subj_str)
+                    )
+                    if is_match:
                         matching_uids.append(uid)
             except Exception:
                 pass
 
         total_matching = len(matching_uids)
         SYNC_STATE["emails_found"] = total_matching
-        SYNC_STATE["current_step"] = f"{total_matching} tickets de caisse Super U identifiés. Analyse en cours..."
+        SYNC_STATE["current_step"] = f"{total_matching} ticket(s) de caisse identifié(s). Analyse en cours..."
 
         if total_matching == 0:
+            finish_time = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
             SYNC_STATE["progress_percent"] = 100
-            SYNC_STATE["current_step"] = f"Aucun e-mail avec l'intitulé exact '{required_phrase}'."
+            SYNC_STATE["current_step"] = "Base à jour : aucun nouveau ticket de caisse Super U à importer."
             SYNC_STATE["is_running"] = False
+            cursor.execute("UPDATE sync_logs SET finished_at = ?, status = 'success', emails_found = 0, tickets_imported = 0, duplicates_skipped = 0 WHERE id = ?", (finish_time, log_id))
+            cursor.execute("UPDATE sync_config SET last_sync_time = ?, last_sync_status = 'success', last_sync_message = ? WHERE id = 1", (finish_time, SYNC_STATE["current_step"]))
+            conn.commit()
+            conn.close()
             mail.logout()
             return
 
@@ -212,14 +265,31 @@ def run_imap_sync(user: str, password: str, server: str = "imap.gmail.com", port
                 target_pdf = caisse_pdf_path or fallback_pdf_path
                 target_fn = caisse_filename or fallback_filename
 
-                if not target_pdf:
-                    continue
+                parsed_ticket = None
+                if target_pdf:
+                    pdf_text = extract_text_from_pdf(target_pdf)
+                    parsed_ticket = parse_superu_ticket(pdf_text, source_type="gmail_imap", source_filename=target_fn)
+                else:
+                    # Fallback: check if the receipt is in HTML body of the email
+                    html_content = None
+                    if msg.is_multipart():
+                        for part in msg.walk():
+                            if part.get_content_type() == "text/html":
+                                payload = part.get_payload(decode=True)
+                                if payload:
+                                    html_content = payload.decode("utf-8", errors="replace")
+                                    break
+                    else:
+                        if msg.get_content_type() == "text/html":
+                            payload = msg.get_payload(decode=True)
+                            if payload:
+                                html_content = payload.decode("utf-8", errors="replace")
 
-                # Extract text and parse
-                pdf_text = extract_text_from_pdf(target_pdf)
-                parsed_ticket = parse_superu_ticket(pdf_text, source_type="gmail_imap", source_filename=target_fn)
+                    if html_content:
+                        safe_fn = f"ticket_{num.decode()}_email.html"
+                        parsed_ticket = parse_html_email(html_content, source_filename=safe_fn)
 
-                if not parsed_ticket or parsed_ticket["total_amount"] <= 0 or not parsed_ticket["items"]:
+                if not parsed_ticket or parsed_ticket.get("total_amount", 0) <= 0 or not parsed_ticket.get("items"):
                     continue
 
                 # Check for duplicate in DB
