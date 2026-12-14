@@ -75,6 +75,12 @@ export async function fetchInflation() {
   return res.json();
 }
 
+export async function fetchLoyaltyHistory() {
+  const res = await fetch(`${API_BASE}/loyalty/history`);
+  if (!res.ok) throw new Error("Erreur lors du chargement de l'historique Carte U");
+  return res.json();
+}
+
 export async function getSyncStatus() {
   const res = await fetch(`${API_BASE}/sync/status`);
   if (!res.ok) throw new Error('Erreur statut synchronisation');

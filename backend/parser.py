@@ -257,15 +257,28 @@ def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filen
     if remises_m:
         discounts_total = parse_price(remises_m.group(1)) or 0.0
 
-    loyalty_bal_m = re.search(r'(?:VOTRE\s+NOUVEAU\s+SOLDE\s+€\s+CARTE\s+U|NOUVEAU\s+SOLDE\s+CARTE\s+U)\s*[:]?\s*([0-9]+[,\.][0-9]{2})\s*€?', full_text, re.I)
+    loyalty_bal_m = re.search(
+        r'(?:VOTRE\s+NOUVEAU\s+SOLDE\s+€?\s*CARTE\s+U|NOUVEAU\s+SOLDE\s+€?\s*CARTE\s+U)\s*[:]?\s*([0-9]+[,\.][0-9]{2})\s*€?',
+        full_text, re.I
+    )
     if loyalty_bal_m:
         loyalty_balance = parse_price(loyalty_bal_m.group(1))
 
-    loyalty_prec_m = re.search(r'(?:VOTRE\s+SOLDE\s+€\s+CARTE\s+U\s+PRECEDENT)\s*[:]?\s*([0-9]+[,\.][0-9]{2})\s*€?', full_text, re.I)
-    if loyalty_prec_m and loyalty_balance:
-        prec = parse_price(loyalty_prec_m.group(1))
-        if prec is not None and loyalty_balance > prec:
-            loyalty_earned = round(loyalty_balance - prec, 2)
+    loyalty_earned_m = re.search(
+        r'VOS\s+€?\s*CARTE\s+U\s+GAGNES\s*:\s*([0-9]+[,\.][0-9]{2})\s*€?',
+        full_text, re.I
+    )
+    if loyalty_earned_m:
+        loyalty_earned = parse_price(loyalty_earned_m.group(1)) or 0.0
+    else:
+        loyalty_prec_m = re.search(
+            r'(?:VOTRE\s+SOLDE\s+€?\s*CARTE\s+U\s+PRECEDENT)\s*[:]?\s*([0-9]+[,\.][0-9]{2})\s*€?',
+            full_text, re.I
+        )
+        if loyalty_prec_m and loyalty_balance is not None:
+            prec = parse_price(loyalty_prec_m.group(1))
+            if prec is not None and loyalty_balance > prec:
+                loyalty_earned = round(loyalty_balance - prec, 2)
 
     # 5. Parse Item Rows
     # Item row pattern: Description followed by price and optional tax code (11, 12, 13)
@@ -377,7 +390,7 @@ def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filen
         "loyalty_balance": loyalty_balance,
         "items_count": len(items),
         "payment_method": payment_method,
-        "raw_text": full_text[:4000],
+        "raw_text": full_text[:12000],
         "source_type": source_type,
         "source_filename": source_filename,
         "items": items

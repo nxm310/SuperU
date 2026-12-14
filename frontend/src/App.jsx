@@ -20,6 +20,7 @@ import TicketDetailModal from './components/TicketDetailModal';
 import ProductHistoryModal from './components/ProductHistoryModal';
 import GmailSyncModal from './components/GmailSyncModal';
 import UploadModal from './components/UploadModal';
+import LoyaltyHistoryModal from './components/LoyaltyHistoryModal';
 
 import {
   fetchDashboardStats,
@@ -43,6 +44,7 @@ export default function App() {
   const [selectedProductName, setSelectedProductName] = useState(null);
   const [isGmailModalOpen, setIsGmailModalOpen] = useState(false);
   const [isUploadModalOpen, setIsUploadModalOpen] = useState(false);
+  const [isLoyaltyModalOpen, setIsLoyaltyModalOpen] = useState(false);
   const [demoMenuOpen, setDemoMenuOpen] = useState(false);
 
   const loadStats = async () => {
@@ -272,6 +274,7 @@ export default function App() {
             onLoadDemo={handleLoadDemo}
             onSelectProduct={(pName) => setSelectedProductName(pName)}
             onNavigateTab={(tab) => setActiveTab(tab)}
+            onOpenLoyaltyHistory={() => setIsLoyaltyModalOpen(true)}
           />
         )}
 
@@ -303,6 +306,13 @@ export default function App() {
         <ProductHistoryModal
           productName={selectedProductName}
           onClose={() => setSelectedProductName(null)}
+          onSelectTicket={handleSelectTicket}
+        />
+      )}
+
+      {isLoyaltyModalOpen && (
+        <LoyaltyHistoryModal
+          onClose={() => setIsLoyaltyModalOpen(false)}
           onSelectTicket={handleSelectTicket}
         />
       )}

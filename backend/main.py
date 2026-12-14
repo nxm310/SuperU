@@ -1,6 +1,7 @@
 import os
 import io
 import csv
+import re
 from typing import Optional, List, Dict, Any
 from datetime import datetime, timedelta
 from fastapi import FastAPI, UploadFile, File, Form, Query, HTTPException, BackgroundTasks
@@ -233,6 +234,20 @@ def get_dashboard_stats(
                 "unit_measure": r["unit_measure"]
             })
 
+    # Latest synchronized Carte U balance across all tickets
+    cursor.execute("""
+        SELECT id, date, loyalty_balance, loyalty_earned, store_name
+        FROM tickets
+        WHERE loyalty_balance IS NOT NULL
+        ORDER BY date DESC, id DESC
+        LIMIT 1
+    """)
+    latest_loyalty_row = cursor.fetchone()
+    loyalty_balance = round(latest_loyalty_row["loyalty_balance"], 2) if latest_loyalty_row else None
+    loyalty_balance_date = latest_loyalty_row["date"] if latest_loyalty_row else None
+    loyalty_balance_ticket_id = latest_loyalty_row["id"] if latest_loyalty_row else None
+    loyalty_last_earned = round(latest_loyalty_row["loyalty_earned"] or 0.0, 2) if latest_loyalty_row else 0.0
+
     conn.close()
 
     return {
@@ -244,6 +259,10 @@ def get_dashboard_stats(
         "avg_ticket": avg_ticket,
         "total_discounts": total_discounts,
         "total_loyalty": total_loyalty,
+        "loyalty_balance": loyalty_balance,
+        "loyalty_balance_date": loyalty_balance_date,
+        "loyalty_balance_ticket_id": loyalty_balance_ticket_id,
+        "loyalty_last_earned": loyalty_last_earned,
         "total_items": total_items,
         "monthly_trend": monthly_trend,
         "categories_breakdown": categories_breakdown,
@@ -251,6 +270,121 @@ def get_dashboard_stats(
         "top_products": top_products,
         "article_search": article or "",
         "article_results": article_results
+    }
+
+
+# --- CARTE U LOYALTY HISTORY ---
+@app.get("/api/loyalty/history")
+def get_loyalty_history():
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, date, store_name, ticket_number, total_amount, loyalty_earned, loyalty_balance, raw_text
+        FROM tickets
+        ORDER BY date ASC, id ASC
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+
+    earned_re = re.compile(r"VOS\s+€?\s*CARTE\s+U\s+GAGNES\s*:\s*([0-9]+[,\.][0-9]{2})", re.I)
+    used_re = re.compile(r"VOS\s+€?\s*CARTE\s+U\s+UTILISES\s*:\s*([0-9]+[,\.][0-9]{2})", re.I)
+    prec_re = re.compile(r"VOTRE\s+SOLDE\s+€?\s*CARTE\s+U\s+PRECEDENT\s*:\s*([0-9]+[,\.][0-9]{2})", re.I)
+    block_re = re.compile(r"\*+\s*VOS\s+€?\s*CARTE\s+U\s+GAGNES\s*\*+\s*\n(.*?)(?:\n\*{5,}|\Z)", re.I | re.S)
+    detail_line_re = re.compile(r"^(.+?)\s+([0-9]+[,\.][0-9]{2})\s*€?$")
+
+    def parse_num(val: str) -> float:
+        return round(float(val.replace(",", ".")), 2)
+
+    balance_curve = []
+    movements = []
+    prev_bal = None
+    latest_bal = None
+    latest_date = None
+    latest_ticket_id = None
+    total_earned = 0.0
+    total_used = 0.0
+    gains_count = 0
+    uses_count = 0
+
+    for r in rows:
+        txt = r["raw_text"] or ""
+        bal = round(r["loyalty_balance"], 2) if r["loyalty_balance"] is not None else None
+        earned = round(r["loyalty_earned"] or 0.0, 2)
+        if earned == 0.0:
+            em = earned_re.search(txt)
+            if em:
+                earned = parse_num(em.group(1))
+
+        used = 0.0
+        um = used_re.search(txt)
+        if um:
+            used = parse_num(um.group(1))
+        else:
+            pm = prec_re.search(txt)
+            ref_prev = parse_num(pm.group(1)) if pm else prev_bal
+            if ref_prev is not None and bal is not None:
+                diff = round(ref_prev + earned - bal, 2)
+                if diff > 0.01:
+                    used = diff
+
+        details = []
+        bm = block_re.search(txt)
+        if bm:
+            for ln in bm.group(1).splitlines():
+                lm = detail_line_re.match(ln.strip())
+                if lm:
+                    details.append({
+                        "label": lm.group(1).strip(),
+                        "amount": parse_num(lm.group(2))
+                    })
+
+        if earned > 0:
+            gains_count += 1
+            total_earned += earned
+        if used > 0:
+            uses_count += 1
+            total_used += used
+
+        if bal is not None:
+            balance_curve.append({
+                "ticket_id": r["id"],
+                "date": r["date"],
+                "balance": bal,
+                "earned": earned,
+                "used": used,
+                "store_name": r["store_name"]
+            })
+            prev_bal = bal
+            latest_bal = bal
+            latest_date = r["date"]
+            latest_ticket_id = r["id"]
+
+        if earned > 0 or used > 0:
+            movements.append({
+                "ticket_id": r["id"],
+                "date": r["date"],
+                "store_name": r["store_name"],
+                "ticket_number": r["ticket_number"],
+                "total_amount": round(r["total_amount"] or 0.0, 2),
+                "earned": earned,
+                "used": used,
+                "balance_after": bal,
+                "details": details
+            })
+
+    return {
+        "summary": {
+            "current_balance": latest_bal if latest_bal is not None else 0.0,
+            "current_balance_date": latest_date,
+            "current_balance_ticket_id": latest_ticket_id,
+            "total_earned": round(total_earned, 2),
+            "total_used": round(total_used, 2),
+            "gains_count": gains_count,
+            "uses_count": uses_count,
+            "tickets_with_card": len(balance_curve)
+        },
+        "balance_curve": balance_curve,
+        "history": list(reversed(movements))
     }
 
 @app.get("/api/articles/autocomplete")
