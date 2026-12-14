@@ -82,9 +82,85 @@ def backfill_ticket_discounts():
     finally:
         conn.close()
 
+def reparse_all_tickets_if_needed():
+    """One-time migration to re-parse all tickets with parser v2 (fixes multi-line qty & pack-size bugs)."""
+    PARSER_VERSION = "2"
+    conn = get_db()
+    cursor = conn.cursor()
+    uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uploads")
+
+    try:
+        cursor.execute("CREATE TABLE IF NOT EXISTS app_meta (key TEXT PRIMARY KEY, value TEXT)")
+        cursor.execute("SELECT value FROM app_meta WHERE key = 'parser_version'")
+        meta_row = cursor.fetchone()
+        if meta_row and meta_row["value"] == PARSER_VERSION:
+            return
+
+        cursor.execute("SELECT id, source_filename, source_type, raw_text, date FROM tickets ORDER BY id ASC")
+        rows = cursor.fetchall()
+
+        for r in rows:
+            fn = r["source_filename"] or ""
+            txt = r["raw_text"] or ""
+            pdf_path = os.path.join(uploads_dir, fn) if fn else ""
+            if pdf_path and os.path.exists(pdf_path) and fn.lower().endswith(".pdf"):
+                extracted = extract_text_from_pdf(pdf_path)
+                if extracted.strip():
+                    txt = extracted
+
+            parsed = parse_superu_ticket(txt, source_type=r["source_type"] or "gmail_imap", source_filename=fn)
+            if not parsed or not parsed.get("items"):
+                continue
+
+            cursor.execute("""
+                UPDATE tickets
+                SET items_count = ?, discounts_total = ?, loyalty_earned = ?, loyalty_balance = ?, raw_text = ?
+                WHERE id = ?
+            """, (
+                parsed["items_count"],
+                parsed["discounts_total"],
+                parsed["loyalty_earned"],
+                parsed["loyalty_balance"],
+                parsed["raw_text"],
+                r["id"]
+            ))
+
+            cursor.execute("DELETE FROM ticket_items WHERE ticket_id = ?", (r["id"],))
+            for it in parsed["items"]:
+                cursor.execute("""
+                    INSERT INTO ticket_items (
+                        ticket_id, line_number, raw_name, clean_name, category,
+                        quantity, unit_price, total_price, discount, unit_measure, date
+                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """, (
+                    r["id"],
+                    it["line_number"],
+                    it["raw_name"],
+                    it["clean_name"],
+                    it["category"],
+                    it["quantity"],
+                    it["unit_price"],
+                    it["total_price"],
+                    it["discount"],
+                    it["unit_measure"],
+                    r["date"] or it["date"]
+                ))
+
+        cursor.execute("""
+            INSERT INTO app_meta (key, value) VALUES ('parser_version', ?)
+            ON CONFLICT(key) DO UPDATE SET value = excluded.value
+        """, (PARSER_VERSION,))
+        conn.commit()
+        print(f"Parser v{PARSER_VERSION} migration completed on {len(rows)} tickets.")
+    except Exception as e:
+        print(f"Parser migration error: {e}")
+    finally:
+        conn.close()
+
 @app.on_event("startup")
 def startup_event():
     init_db()
+    reparse_all_tickets_if_needed()
     backfill_ticket_discounts()
 
 # Models
@@ -912,10 +988,39 @@ def get_inflation_ranking():
     for row in eligible:
         pname = row["clean_name"]
         cat = row["category"]
-        cursor.execute("SELECT unit_price, date FROM ticket_items WHERE clean_name = ? ORDER BY date ASC LIMIT 1", (pname,))
-        first_row = cursor.fetchone()
-        cursor.execute("SELECT unit_price, date FROM ticket_items WHERE clean_name = ? ORDER BY date DESC LIMIT 1", (pname,))
-        last_row = cursor.fetchone()
+
+        # If this product has >= 2 weight-based ('kg') entries, compare €/kg consistently
+        # instead of mixing old-format pack totals ('pièce') with €/kg prices.
+        cursor.execute(
+            "SELECT COUNT(*) FROM ticket_items WHERE clean_name = ? AND unit_measure = 'kg'",
+            (pname,)
+        )
+        kg_count = cursor.fetchone()[0]
+
+        if kg_count >= 2:
+            cursor.execute(
+                "SELECT unit_price, date FROM ticket_items WHERE clean_name = ? AND unit_measure = 'kg' ORDER BY date ASC LIMIT 1",
+                (pname,)
+            )
+            first_row = cursor.fetchone()
+            cursor.execute(
+                "SELECT unit_price, date FROM ticket_items WHERE clean_name = ? AND unit_measure = 'kg' ORDER BY date DESC LIMIT 1",
+                (pname,)
+            )
+            last_row = cursor.fetchone()
+            eff_count = kg_count
+        else:
+            cursor.execute(
+                "SELECT unit_price, date FROM ticket_items WHERE clean_name = ? ORDER BY date ASC LIMIT 1",
+                (pname,)
+            )
+            first_row = cursor.fetchone()
+            cursor.execute(
+                "SELECT unit_price, date FROM ticket_items WHERE clean_name = ? ORDER BY date DESC LIMIT 1",
+                (pname,)
+            )
+            last_row = cursor.fetchone()
+            eff_count = row["count"]
 
         if first_row and last_row and first_row[0] > 0:
             fp = first_row[0]
@@ -931,7 +1036,7 @@ def get_inflation_ranking():
                 "last_date": last_row[1],
                 "diff": diff,
                 "pct": pct,
-                "count": row["count"]
+                "count": eff_count
             })
 
     conn.close()

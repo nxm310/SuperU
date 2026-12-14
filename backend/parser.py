@@ -332,28 +332,54 @@ def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filen
     # e.g.: FILET DE POULET CAISSETTE                   9,40 €  11
     #       SA RECOMPENSE BF PEDIGREE 140G               1,89 €   13
     item_re = re.compile(r'^(.+?)\s+([0-9]+[,\.][0-9]{2})\s*€(?:\s+(\d{1,2}))?$', re.I)
-    qty_re = re.compile(r'(\d+)\s*[xX]\s*([0-9]+[,\.][0-9]{2})\s*(?:EUR|€)?', re.I)
-    weight_re = re.compile(r'([0-9]+[,\.][0-9]+)\s*kg\s*[xX]\s*([0-9]+[,\.][0-9]{2})\s*(?:€|EUR)/kg', re.I)
-    discount_re = re.compile(r'(?:REMISE|PROMO|AVANTAGE)\s+([A-Z0-9\s]+)?\s*(-?[0-9]+[,\.][0-9]{2})', re.I)
+    # Old-format multi-line quantity: "2 x     3,17 €                          6,34 €  11"
+    qty_total_re = re.compile(r'^\s*(\d+)\s*[xX]\s*([0-9]+[,\.][0-9]{2})\s*(?:EUR|€)\s+([0-9]+[,\.][0-9]{2})\s*€?(?:\s+(\d{1,2}))?\s*$', re.I)
+    # New-format modifier line below item: "2 x       2,08 EUR"
+    qty_only_re = re.compile(r'^\s*(\d+)\s*[xX]\s*([0-9]+[,\.][0-9]{2})\s*(?:EUR|€)\s*$', re.I)
+    weight_re = re.compile(r'^\s*([0-9]+[,\.][0-9]+)\s*kg\s*[xX]\s*([0-9]+[,\.][0-9]{2})\s*(?:€|EUR)/kg(?:\s+([0-9]+[,\.][0-9]{2})\s*€?)?', re.I)
+    discount_re = re.compile(r'^(?:REMISE|PROMO|AVANTAGE)\s+([A-Z0-9\s]+)?\s*(-?[0-9]+[,\.][0-9]{2})', re.I)
 
     current_cat = "Épicerie Divers"
     current_idx = 0
+    pending_name = None
 
-    stop_words = ["TOTAL [", "TOTAL   ", "SOUS-TOTAL", "NOMBRE DE LIGNES", "VOS AVANTAGES", "TICKET A CONSERVER"]
+    stop_words = [
+        "TOTAL [", "TOTAL   ", "SOUS-TOTAL", "SOUS TOTAL", "===========",
+        "NOMBRE DE LIGNES", "VOS AVANTAGES", "TICKET A CONSERVER"
+    ]
+    skip_item_keywords = [
+        "TOTAL", "SOUS-TOTAL", "SOUS TOTAL", "VENTE", "ARTICLE", "SIRET", "TVA", "MAGASIN",
+        "ROUTE DE PAVANT", "TELEPHONE", "CB SANS CONTACT", "CARTE BANCAIRE",
+        "OPERATEUR", "OPÉRATEUR", "HASH", "POUR VOTRE ACHAT",
+        "DONT ECO-PARTICIPATION", "ECO-PARTICIPATION", "DUREE DE GARANTIE", "DISPO PIECES"
+    ]
 
-    for line in lines:
+    for idx_line, line in enumerate(lines):
         line_clean = line.strip()
+        if not line_clean:
+            continue
 
         # Stop when hitting the summary/totals section
         if any(sw in line_clean.upper() for sw in stop_words):
             break
 
-        # Check for section header
+        next_line = lines[idx_line + 1].strip() if idx_line + 1 < len(lines) else ""
+        next_is_qty_total = bool(qty_total_re.match(next_line))
+
+        # Check for section header (never treat a pending product name before qty_total as section header)
         if line_clean.startswith(">>>>"):
             current_cat = line_clean.replace(">>>>", "").strip().title()
+            pending_name = None
             continue
-        elif line_clean.isupper() and len(line_clean) < 30 and not any(c in line_clean for c in [':', '€', '/', '1', '2', '3', '4', '5', '6', '7', '8', '9']) and not any(sw in line_clean for sw in ['VENTE', 'BELLON', 'DISTRIBUTION', 'ROUTE', 'FRANCE', 'TELEPHONE', 'ARTICLE']):
+        elif (
+            not next_is_qty_total
+            and line_clean.isupper()
+            and len(line_clean) < 35
+            and not any(c in line_clean for c in [':', '€', '/', '1', '2', '3', '4', '5', '6', '7', '8', '9'])
+            and not any(sw in line_clean for sw in ['VENTE', 'BELLON', 'DISTRIBUTION', 'ROUTE', 'FRANCE', 'TELEPHONE', 'ARTICLE', 'CHARLY SUR MARNE'])
+        ):
             current_cat = line_clean.strip().title()
+            pending_name = None
             continue
 
         # Check discount modifier line
@@ -362,39 +388,68 @@ def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filen
             disc_val = abs(parse_price(disc_m.group(2)) or 0.0)
             items[-1]["discount"] += disc_val
             discounts_total = max(discounts_total, items[-1]["discount"])
+            pending_name = None
             continue
 
-        # Check quantity multiplier line: e.g. "2 x 1,84 EUR"
-        qm = qty_re.search(line_clean)
+        # Check old-format multi-line quantity with total price: "2 x 3,17 € 6,34 € 11"
+        qtm = qty_total_re.match(line_clean)
+        if qtm:
+            qty_val = float(qtm.group(1))
+            up_val = parse_price(qtm.group(2))
+            tot_val = parse_price(qtm.group(3))
+            if pending_name and tot_val is not None and tot_val > 0 and len(pending_name) >= 3:
+                current_idx += 1
+                clean_name = clean_product_name(pending_name)
+                cat = categorize_item(clean_name, current_cat)
+                items.append({
+                    "line_number": current_idx,
+                    "raw_name": pending_name,
+                    "clean_name": clean_name,
+                    "category": cat,
+                    "quantity": qty_val,
+                    "unit_price": up_val if up_val is not None else round(tot_val / max(qty_val, 1.0), 2),
+                    "total_price": tot_val,
+                    "discount": 0.0,
+                    "unit_measure": "pièce",
+                    "date": ticket_date
+                })
+            elif items:
+                items[-1]["quantity"] = qty_val
+                if up_val:
+                    items[-1]["unit_price"] = up_val
+            pending_name = None
+            continue
+
+        # Check new-format quantity multiplier line: e.g. "2 x 1,84 EUR"
+        qm = qty_only_re.match(line_clean)
         if qm and items:
             items[-1]["quantity"] = float(qm.group(1))
             up = parse_price(qm.group(2))
             if up:
                 items[-1]["unit_price"] = up
+            pending_name = None
             continue
 
         # Check weight multiplier line: e.g. "0,850 kg x 2,90 €/kg"
-        wm = weight_re.search(line_clean)
+        wm = weight_re.match(line_clean)
         if wm and items:
             items[-1]["quantity"] = parse_price(wm.group(1)) or 1.0
             up = parse_price(wm.group(2))
             if up:
                 items[-1]["unit_price"] = up
                 items[-1]["unit_measure"] = "kg"
+            pending_name = None
             continue
 
-        # Match product line
+        # Match single-line product: "PRODUCT NAME    1,89 €   13"
         m = item_re.match(line_clean)
         if m:
             raw_name = m.group(1).strip()
             price_val = parse_price(m.group(2))
+            pending_name = None
 
-            # Exclude header/totals/tax lines
-            if any(skip in raw_name.upper() for skip in [
-                "TOTAL", "SOUS-TOTAL", "VENTE", "ARTICLE", "SIRET", "TVA", "MAGASIN",
-                "ROUTE DE PAVANT", "TELEPHONE", "CB SANS CONTACT", "CARTE BANCAIRE",
-                "OPERATEUR", "OPÉRATEUR", "HASH", "POUR VOTRE ACHAT"
-            ]):
+            # Exclude header/totals/tax/eco-participation lines
+            if any(skip in raw_name.upper() for skip in skip_item_keywords):
                 continue
 
             if price_val is not None and price_val > 0 and len(raw_name) >= 3:
@@ -414,6 +469,13 @@ def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filen
                     "unit_measure": "pièce",
                     "date": ticket_date
                 })
+            continue
+
+        # If next line is old-format qty_total, save this line as pending product name
+        if next_is_qty_total and not any(skip in line_clean.upper() for skip in skip_item_keywords):
+            pending_name = line_clean
+        else:
+            pending_name = None
 
     if total_amount is None:
         if items:
