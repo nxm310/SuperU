@@ -440,6 +440,84 @@ def get_loyalty_history():
         "history": list(reversed(movements))
     }
 
+
+# --- DISCOUNTS / ECONOMIES HISTORY ---
+@app.get("/api/discounts/history")
+def get_discounts_history():
+    conn = get_db()
+    cursor = conn.cursor()
+    cursor.execute("""
+        SELECT id, date, store_name, ticket_number, total_amount, discounts_total, raw_text
+        FROM tickets
+        WHERE COALESCE(discounts_total, 0) > 0
+        ORDER BY date DESC, id DESC
+    """)
+    rows = cursor.fetchall()
+    conn.close()
+
+    yearly_map: Dict[str, Dict[str, Any]] = {}
+    monthly_map: Dict[str, Dict[str, Any]] = {}
+    history = []
+    total_discounts = 0.0
+
+    for r in rows:
+        date_str = str(r["date"] or "")
+        yr = date_str[:4] if len(date_str) >= 4 else ""
+        mo = date_str[:7] if len(date_str) >= 7 else ""
+        disc = round(float(r["discounts_total"] or 0.0), 2)
+        total_discounts += disc
+
+        if yr:
+            if yr not in yearly_map:
+                yearly_map[yr] = {"year": yr, "amount": 0.0, "tickets_count": 0, "months": set()}
+            yearly_map[yr]["amount"] = round(yearly_map[yr]["amount"] + disc, 2)
+            yearly_map[yr]["tickets_count"] += 1
+            if mo:
+                yearly_map[yr]["months"].add(mo)
+
+        if mo:
+            if mo not in monthly_map:
+                monthly_map[mo] = {"month": mo, "year": yr, "amount": 0.0, "tickets_count": 0}
+            monthly_map[mo]["amount"] = round(monthly_map[mo]["amount"] + disc, 2)
+            monthly_map[mo]["tickets_count"] += 1
+
+        history.append({
+            "ticket_id": r["id"],
+            "date": r["date"],
+            "year": yr,
+            "month": mo,
+            "store_name": r["store_name"],
+            "ticket_number": r["ticket_number"],
+            "total_amount": round(float(r["total_amount"] or 0.0), 2),
+            "discount": disc,
+            "details": extract_immediate_discounts(r["raw_text"] or "")["items"],
+        })
+
+    by_year = [
+        {
+            "year": item["year"],
+            "amount": item["amount"],
+            "tickets_count": item["tickets_count"],
+            "months_count": len(item["months"]),
+        }
+        for item in sorted(yearly_map.values(), key=lambda x: x["year"], reverse=True)
+    ]
+
+    by_month = sorted(monthly_map.values(), key=lambda x: x["month"])
+    best_month = max(by_month, key=lambda x: x["amount"]) if by_month else None
+
+    return {
+        "summary": {
+            "total_discounts": round(total_discounts, 2),
+            "tickets_with_discounts": len(history),
+            "avg_discount": round(total_discounts / len(history), 2) if history else 0.0,
+            "best_month": best_month,
+        },
+        "by_year": by_year,
+        "by_month": by_month,
+        "history": history,
+    }
+
 @app.get("/api/articles/autocomplete")
 def autocomplete_articles(q: str = Query(..., min_length=1)):
     conn = get_db()

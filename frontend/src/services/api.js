@@ -81,6 +81,12 @@ export async function fetchLoyaltyHistory() {
   return res.json();
 }
 
+export async function fetchDiscountsHistory() {
+  const res = await fetch(`${API_BASE}/discounts/history`);
+  if (!res.ok) throw new Error("Erreur lors du chargement de l'historique des économies");
+  return res.json();
+}
+
 export async function getSyncStatus() {
   const res = await fetch(`${API_BASE}/sync/status`);
   if (!res.ok) throw new Error('Erreur statut synchronisation');
