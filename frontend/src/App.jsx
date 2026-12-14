@@ -315,6 +315,7 @@ export default function App() {
 
       {isLoyaltyModalOpen && (
         <LoyaltyHistoryModal
+          initialYear={selectedYear}
           onClose={() => setIsLoyaltyModalOpen(false)}
           onSelectTicket={handleSelectTicket}
         />

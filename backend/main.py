@@ -350,6 +350,8 @@ def get_loyalty_history():
 
     balance_curve = []
     movements = []
+    yearly_map: Dict[str, Dict[str, Any]] = {}
+    monthly_map: Dict[str, Dict[str, Any]] = {}
     prev_bal = None
     latest_bal = None
     latest_date = None
@@ -360,6 +362,9 @@ def get_loyalty_history():
     uses_count = 0
 
     for r in rows:
+        date_str = str(r["date"] or "")
+        yr = date_str[:4] if len(date_str) >= 4 else ""
+        mo = date_str[:7] if len(date_str) >= 7 else ""
         txt = r["raw_text"] or ""
         bal = round(r["loyalty_balance"], 2) if r["loyalty_balance"] is not None else None
         earned = round(r["loyalty_earned"] or 0.0, 2)
@@ -402,6 +407,8 @@ def get_loyalty_history():
             balance_curve.append({
                 "ticket_id": r["id"],
                 "date": r["date"],
+                "year": yr,
+                "month": mo,
                 "balance": bal,
                 "earned": earned,
                 "used": used,
@@ -413,9 +420,47 @@ def get_loyalty_history():
             latest_ticket_id = r["id"]
 
         if earned > 0 or used > 0:
+            if yr:
+                if yr not in yearly_map:
+                    yearly_map[yr] = {
+                        "year": yr,
+                        "earned": 0.0,
+                        "used": 0.0,
+                        "gains_count": 0,
+                        "uses_count": 0,
+                        "months": set()
+                    }
+                yearly_map[yr]["earned"] = round(yearly_map[yr]["earned"] + earned, 2)
+                yearly_map[yr]["used"] = round(yearly_map[yr]["used"] + used, 2)
+                if earned > 0:
+                    yearly_map[yr]["gains_count"] += 1
+                if used > 0:
+                    yearly_map[yr]["uses_count"] += 1
+                if mo:
+                    yearly_map[yr]["months"].add(mo)
+
+            if mo:
+                if mo not in monthly_map:
+                    monthly_map[mo] = {
+                        "month": mo,
+                        "year": yr,
+                        "earned": 0.0,
+                        "used": 0.0,
+                        "gains_count": 0,
+                        "uses_count": 0
+                    }
+                monthly_map[mo]["earned"] = round(monthly_map[mo]["earned"] + earned, 2)
+                monthly_map[mo]["used"] = round(monthly_map[mo]["used"] + used, 2)
+                if earned > 0:
+                    monthly_map[mo]["gains_count"] += 1
+                if used > 0:
+                    monthly_map[mo]["uses_count"] += 1
+
             movements.append({
                 "ticket_id": r["id"],
                 "date": r["date"],
+                "year": yr,
+                "month": mo,
                 "store_name": r["store_name"],
                 "ticket_number": r["ticket_number"],
                 "total_amount": round(r["total_amount"] or 0.0, 2),
@@ -424,6 +469,19 @@ def get_loyalty_history():
                 "balance_after": bal,
                 "details": details
             })
+
+    by_year = [
+        {
+            "year": item["year"],
+            "earned": item["earned"],
+            "used": item["used"],
+            "gains_count": item["gains_count"],
+            "uses_count": item["uses_count"],
+            "months_count": len(item["months"]),
+        }
+        for item in sorted(yearly_map.values(), key=lambda x: x["year"], reverse=True)
+    ]
+    by_month = sorted(monthly_map.values(), key=lambda x: x["month"])
 
     return {
         "summary": {
@@ -436,6 +494,8 @@ def get_loyalty_history():
             "uses_count": uses_count,
             "tickets_with_card": len(balance_curve)
         },
+        "by_year": by_year,
+        "by_month": by_month,
         "balance_curve": balance_curve,
         "history": list(reversed(movements))
     }
