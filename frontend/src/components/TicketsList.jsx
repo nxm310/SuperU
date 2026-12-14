@@ -198,7 +198,7 @@ export default function TicketsList({ onSelectTicket, onOpenUpload, onOpenSync }
                     className="hover:bg-sky-50/50 cursor-pointer transition group"
                   >
                     <td className="py-3.5 px-4 font-semibold text-slate-900 whitespace-nowrap">
-                      {new Date(t.date).toLocaleDateString('fr-FR', {
+                      {new Date(String(t.date).replace(' ', 'T')).toLocaleDateString('fr-FR', {
                         day: '2-digit',
                         month: '2-digit',
                         year: 'numeric',
@@ -222,8 +222,14 @@ export default function TicketsList({ onSelectTicket, onOpenUpload, onOpenSync }
                         {t.items_count}
                       </span>
                     </td>
-                    <td className="py-3.5 px-4 text-right font-medium text-emerald-600">
-                      {t.discounts_total > 0 ? `-${t.discounts_total.toFixed(2)} €` : '-'}
+                    <td className="py-3.5 px-4 text-right font-semibold text-emerald-600 whitespace-nowrap">
+                      {t.discounts_total > 0 ? (
+                        <span className="inline-flex items-center px-2 py-0.5 rounded-full bg-emerald-50 text-emerald-700 border border-emerald-200/70 font-bold text-[11px]">
+                          -{t.discounts_total.toFixed(2)} €
+                        </span>
+                      ) : (
+                        <span className="text-slate-300 font-normal">-</span>
+                      )}
                     </td>
                     <td className="py-3.5 px-4 text-right font-medium text-sky-600">
                       {t.loyalty_earned > 0 ? `+${t.loyalty_earned.toFixed(2)} €` : '-'}

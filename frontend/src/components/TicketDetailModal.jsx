@@ -27,7 +27,7 @@ export default function TicketDetailModal({ ticket, onClose, onDelete }) {
     }
   };
 
-  const formattedDate = new Date(ticket.date).toLocaleString('fr-FR', {
+  const formattedDate = new Date(String(ticket.date).replace(' ', 'T')).toLocaleString('fr-FR', {
     day: '2-digit',
     month: '2-digit',
     year: 'numeric',
@@ -156,9 +156,21 @@ export default function TicketDetailModal({ ticket, onClose, onDelete }) {
               </div>
 
               {ticket.discounts_total > 0 && (
-                <div className="flex justify-between text-emerald-700 font-medium">
-                  <span>DONT REMISES IMMÉDIATES</span>
-                  <span>-{ticket.discounts_total.toFixed(2)} €</span>
+                <div className="space-y-1">
+                  <div className="flex justify-between text-emerald-700 font-semibold">
+                    <span>RÉDUCTIONS IMMÉDIATES</span>
+                    <span>-{ticket.discounts_total.toFixed(2)} €</span>
+                  </div>
+                  {ticket.immediate_discounts && ticket.immediate_discounts.length > 0 && (
+                    <div className="bg-emerald-50/70 border border-emerald-100 rounded px-2 py-1.5 space-y-0.5 text-[11px] text-emerald-800">
+                      {ticket.immediate_discounts.map((d, idx) => (
+                        <div key={idx} className="flex justify-between gap-2">
+                          <span className="truncate">{d.label}</span>
+                          <span className="font-semibold shrink-0">-{d.amount.toFixed(2)} €</span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
                 </div>
               )}
 

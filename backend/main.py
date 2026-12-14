@@ -11,7 +11,7 @@ from fastapi.responses import FileResponse, StreamingResponse
 from pydantic import BaseModel
 
 from .db import get_db, init_db
-from .parser import parse_superu_ticket, parse_html_email, extract_text_from_pdf
+from .parser import parse_superu_ticket, parse_html_email, extract_text_from_pdf, extract_immediate_discounts
 from .demo_data import generate_demo_tickets, clear_demo_tickets, clear_all_tickets
 from .gmail_sync import (
     SYNC_STATE,
@@ -30,9 +30,62 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+def backfill_ticket_discounts():
+    """Backfill immediate discounts and refresh truncated raw_text from archived PDFs."""
+    conn = get_db()
+    cursor = conn.cursor()
+    uploads_dir = os.path.join(os.path.dirname(os.path.abspath(__file__)), "..", "uploads")
+
+    try:
+        cursor.execute("""
+            SELECT id, source_filename, discounts_total, raw_text
+            FROM tickets
+            WHERE COALESCE(discounts_total, 0) = 0
+               OR (length(raw_text) >= 3995 AND length(raw_text) <= 4000)
+        """)
+        rows = cursor.fetchall()
+
+        for r in rows:
+            raw_text = r["raw_text"] or ""
+            updated_raw_text = None
+
+            if 3995 <= len(raw_text) <= 4000 and r["source_filename"]:
+                pdf_path = os.path.join(uploads_dir, r["source_filename"])
+                if os.path.exists(pdf_path) and pdf_path.lower().endswith(".pdf"):
+                    pdf_text = extract_text_from_pdf(pdf_path)
+                    norm_text = "\n".join(line.strip() for line in pdf_text.splitlines() if line.strip())
+                    if len(norm_text) > len(raw_text):
+                        raw_text = norm_text[:12000]
+                        updated_raw_text = raw_text
+
+            disc_total = extract_immediate_discounts(raw_text)["total"]
+            if disc_total > 0 and (r["discounts_total"] or 0.0) == 0.0:
+                if updated_raw_text is not None:
+                    cursor.execute(
+                        "UPDATE tickets SET discounts_total = ?, raw_text = ? WHERE id = ?",
+                        (disc_total, updated_raw_text, r["id"])
+                    )
+                else:
+                    cursor.execute(
+                        "UPDATE tickets SET discounts_total = ? WHERE id = ?",
+                        (disc_total, r["id"])
+                    )
+            elif updated_raw_text is not None:
+                cursor.execute(
+                    "UPDATE tickets SET raw_text = ? WHERE id = ?",
+                    (updated_raw_text, r["id"])
+                )
+
+        conn.commit()
+    except Exception as e:
+        print(f"Discount backfill error: {e}")
+    finally:
+        conn.close()
+
 @app.on_event("startup")
 def startup_event():
     init_db()
+    backfill_ticket_discounts()
 
 # Models
 class IMAPCredentials(BaseModel):
@@ -477,6 +530,7 @@ def get_ticket_detail(ticket_id: int):
     conn.close()
     ticket_dict = dict(ticket)
     ticket_dict["items"] = items
+    ticket_dict["immediate_discounts"] = extract_immediate_discounts(ticket_dict.get("raw_text") or "")["items"]
     return ticket_dict
 
 @app.delete("/api/tickets/{ticket_id}")

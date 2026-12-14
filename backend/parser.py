@@ -171,6 +171,54 @@ def extract_text_from_pdf(pdf_path: str) -> str:
         print(f"Error reading PDF {pdf_path}: {e}")
     return "\n".join(text_content)
 
+def extract_immediate_discounts(raw_text: str) -> Dict[str, Any]:
+    """
+    Extracts Super U immediate discounts ('VOS REDUCTIONS IMMEDIATES' / 'TOTAL REDUCTIONS IMMEDIATES'
+    or legacy 'REMISE TOTALE' / 'DONT REMISES').
+    Returns {"total": float (positive amount), "items": [{"label": str, "amount": float}]}.
+    """
+    if not raw_text:
+        return {"total": 0.0, "items": []}
+
+    block_re = re.compile(
+        r'\*+\s*VOS\s+R[EÉ]DUCTIONS?\s+IMM[EÉ]DIATES?\s*\*+\s*\n(.*?)(?:\n\*{5,}|\Z)',
+        re.I | re.S
+    )
+    line_re = re.compile(r'^(.+?)\s+-?([0-9]+[,\.][0-9]{2})\s*€?$')
+    total_patterns = [
+        re.compile(r'TOTAL\s+R[EÉ]DUCTIONS?\s+IMM[EÉ]DIATES?\s*[:]?\s*-?\s*([0-9]+[,\.][0-9]{2})\s*€?', re.I),
+        re.compile(r'REMISE\s+TOTALE\s*[:]?\s*-?\s*([0-9]+[,\.][0-9]{2})\s*€?', re.I),
+        re.compile(r'(?:DONT\s+REMISES?|TOTAL\s+REMISES?|REMISES?\s+D[EÉ]DUITES?)\s*[:]?\s*-?\s*([0-9]+[,\.][0-9]{2})\s*€?', re.I),
+    ]
+
+    items: List[Dict[str, Any]] = []
+    bm = block_re.search(raw_text)
+    if bm:
+        for ln in bm.group(1).splitlines():
+            s = ln.strip()
+            if not s or s.upper().startswith("TOTAL"):
+                continue
+            lm = line_re.match(s)
+            if lm:
+                val = parse_price(lm.group(2))
+                if val is not None and val > 0:
+                    clean_label = re.sub(r'\s+', ' ', lm.group(1).strip())
+                    items.append({"label": clean_label, "amount": round(abs(val), 2)})
+
+    total = 0.0
+    for rx in total_patterns:
+        m = rx.search(raw_text)
+        if m:
+            val = parse_price(m.group(1))
+            if val is not None and val > 0:
+                total = round(abs(val), 2)
+                break
+
+    if total == 0.0 and items:
+        total = round(sum(it["amount"] for it in items), 2)
+
+    return {"total": total, "items": items}
+
 def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filename: str = "") -> Optional[Dict[str, Any]]:
     """
     Parses a Super U receipt text.
@@ -253,9 +301,8 @@ def parse_superu_ticket(raw_text: str, source_type: str = "manual", source_filen
             total_amount = parse_price(cb_tot_m.group(1))
 
     # Discounts & Loyalty
-    remises_m = re.search(r'(?:DONT\s+REMISES?|TOTAL\s+REMISES?|REMISES?\s+DEDUITE)\s*[:]?\s*([0-9]+[,\.][0-9]{2})\s*€?', full_text, re.I)
-    if remises_m:
-        discounts_total = parse_price(remises_m.group(1)) or 0.0
+    disc_info = extract_immediate_discounts(full_text)
+    discounts_total = disc_info["total"]
 
     loyalty_bal_m = re.search(
         r'(?:VOTRE\s+NOUVEAU\s+SOLDE\s+€?\s*CARTE\s+U|NOUVEAU\s+SOLDE\s+€?\s*CARTE\s+U)\s*[:]?\s*([0-9]+[,\.][0-9]{2})\s*€?',
